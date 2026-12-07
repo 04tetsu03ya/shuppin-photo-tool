@@ -515,13 +515,55 @@ def render_closeup(path: Path, args, rotation: int = 0, crop=None, whiten: bool 
     return sq.resize((args.size, args.size), Image.LANCZOS)
 
 
-def extract_subject(path: Path, args, session, rotation: int = 0, raw: np.ndarray | None = None):
+def slot_aspect(args, slots: int = 1) -> float:
+    """出来上がりの中で1枚が占める枠の縦横比（ペアなら半分の幅）"""
+    rw, rh = parse_ratio(args.ratio)
+    out_w, out_h = args.size, args.size * rh / rw
+    gap = min(out_w, out_h) * args.gap if slots > 1 else 0
+    return ((out_w - gap * (slots - 1)) / slots) / out_h
+
+
+def crop_around(img: Image.Image, box, aspect: float, margin: float) -> Image.Image:
+    """商品（box）が中央に来るように、背景ごと指定の縦横比で切り抜く。
+    商品のまわりに margin の余白。写真の外にはみ出す分は白で埋める"""
+    W, H = img.size
+    x0, y0, x1, y1 = box
+    bw, bh = x1 - x0, y1 - y0
+    m = min(0.45, max(0.0, margin))
+    need_w, need_h = bw / (1 - 2 * m), bh / (1 - 2 * m)
+    if aspect is None:  # 商品の形そのまま（余白つき）
+        aspect = need_w / need_h
+    if need_w / need_h > aspect:
+        rw = need_w; rh = rw / aspect
+    else:
+        rh = need_h; rw = rh * aspect
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    left, top = cx - rw / 2, cy - rh / 2
+    # 写真の中に収まるなら、はみ出さないように寄せる（商品は少しずれても背景で埋まる方が自然）
+    if rw <= W:
+        left = min(max(0, left), W - rw)
+    if rh <= H:
+        top = min(max(0, top), H - rh)
+    out = Image.new("RGB", (max(1, round(rw)), max(1, round(rh))), (255, 255, 255))
+    out.paste(img, (round(-left), round(-top)))
+    return out
+
+
+def extract_subject(path: Path, args, session, rotation: int = 0, raw: np.ndarray | None = None,
+                    slots: int = 1):
     """商品部分だけを切り出す。(画像, マスク or None) を返す"""
     img = rotate_img(load_image(path), rotation)
     if raw is not None:
         raw = rotate_raw(raw, rotation)
     if args.keep_bg:
-        return img, None
+        # 背景は残す：商品の位置だけAIで調べて、商品が中心になるように切り抜く
+        box = None
+        if session is not None:
+            box = bbox_from_mask(make_mask(img, session, raw, refine=False))
+        if box is None:
+            box = (0, 0, img.width, img.height)
+        # 1枚：出来上がりの形（正方形）いっぱいに。ペア：商品の形のまま切り抜いて、あとで白地に並べる
+        return crop_around(img, box, slot_aspect(args, slots) if slots == 1 else None, args.margin), None
     mask = make_mask(img, session, raw, refine=not args.no_refine)
     box = bbox_from_mask(mask)
     if box is None:
@@ -536,6 +578,28 @@ def compose(items, args) -> Image.Image:
     rw, rh = parse_ratio(args.ratio)
     out_w = args.size
     out_h = round(args.size * rh / rw)
+    if args.keep_bg:
+        # 背景を残す場合：切り抜いた写真をそのまま枠いっぱいに並べる（ペアの間だけ白いすき間）
+        gap = round(min(out_w, out_h) * args.gap) if len(items) > 1 else 0
+        sw = (out_w - gap * (len(items) - 1)) // len(items)
+        canvas = Image.new("RGB", (out_w, out_h), (255, 255, 255))
+        if len(items) == 1:
+            return items[0][0].resize((out_w, out_h), Image.LANCZOS)
+        # ペア：同じ高さにそろえて、白地の中央に並べる
+        pad = round(min(out_w, out_h) * args.margin * 0.5)
+        h = min(out_h - 2 * pad, min((sw * im.height / im.width) for im, _ in items))
+        h = int(min(h, out_h - 2 * pad))
+        sizes = [(max(1, int(im.width * h / im.height)), h) for im, _ in items]
+        total = sum(w for w, _ in sizes) + gap * (len(items) - 1)
+        if total > out_w - 2 * pad:  # 幅が足りなければ全体を縮める
+            k = (out_w - 2 * pad - gap * (len(items) - 1)) / sum(w for w, _ in sizes)
+            sizes = [(max(1, int(w * k)), max(1, int(hh * k))) for w, hh in sizes]
+            total = sum(w for w, _ in sizes) + gap * (len(items) - 1)
+        x = (out_w - total) // 2
+        for (im, _), (w, hh) in zip(items, sizes):
+            canvas.paste(im.resize((w, hh), Image.LANCZOS), (x, (out_h - hh) // 2))
+            x += w + gap
+        return canvas
     pad = round(min(out_w, out_h) * args.margin)
     gap = round(min(out_w, out_h) * args.gap) if len(items) > 1 else 0
     avail_w, avail_h = out_w - pad * 2, out_h - pad * 2
@@ -658,17 +722,15 @@ def main():
     if not files:
         sys.exit("画像が見つかりませんでした")
 
-    session = None
-    if not args.keep_bg:
-        print(f"切り抜きモデルを準備中: {args.model}（初回はダウンロードに少し時間がかかります）")
-        session = new_session(args.model)
+    print(f"切り抜きモデルを準備中: {args.model}（初回はダウンロードに少し時間がかかります）")
+    session = new_session(args.model)
 
     groups = make_groups(files, args.pair)
     ok, ng = 0, []
     for i, (group, stem) in enumerate(groups, 1):
         names = " + ".join(f.name for f in group)
         try:
-            items = [extract_subject(f, args, session) for f in group]
+            items = [extract_subject(f, args, session, slots=len(group)) for f in group]
             out = save(compose(items, args), out_dir, stem, args)
             ok += 1
             print(f"[{i}/{len(groups)}] OK  {names} -> {out.name}")

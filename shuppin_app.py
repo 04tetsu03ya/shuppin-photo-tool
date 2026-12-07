@@ -56,7 +56,7 @@ except Exception:
 from PIL import Image, ImageTk  # noqa: E402
 
 APP_TITLE = "出品写真ツール"
-APP_VERSION = "1.7.0"
+APP_VERSION = "1.8.0"
 MODELS = {"標準（速い）": "isnet-general-use", "高精度（遅い）": "birefnet-general"}
 ANALYZE_MODEL = "isnet-general-use"
 SIZES = ["1200", "1080", "1500", "1000", "800"]
@@ -869,7 +869,7 @@ class App:
         q = self.ui_q
         try:
             out_dir.mkdir(parents=True, exist_ok=True)
-            session = None if args.keep_bg else self.get_session(args.model)
+            session = self.get_session(args.model)  # 背景を残す場合も、商品の位置を調べるのに使う
             reuse = args.model == ANALYZE_MODEL  # 下調べのAI結果を使い回せる
             q.put(("total", len(groups)))
             ok = ng = 0
@@ -882,7 +882,8 @@ class App:
                         it = g[0]
                         canvas = core.render_closeup(it.path, args, it.rotation, it.crop, raw=it.raw)
                     else:
-                        parts = [core.extract_subject(it.path, args, session, it.rotation, it.raw if reuse else None)
+                        parts = [core.extract_subject(it.path, args, session, it.rotation, it.raw if reuse else None,
+                                                      slots=len(g))
                                  for it in g]
                         canvas = core.compose(parts, args)
                     core.save(canvas, out_dir, stem, args, overwrite=False)
