@@ -56,9 +56,10 @@ except Exception:
 from PIL import Image, ImageTk  # noqa: E402
 
 APP_TITLE = "出品写真ツール"
-APP_VERSION = "1.8.0"
+APP_VERSION = "1.9.0"
 MODELS = {"標準（速い）": "isnet-general-use", "高精度（遅い）": "birefnet-general"}
 ANALYZE_MODEL = "isnet-general-use"
+FIT_CHOICES = ["商品に合わせて切る（床を写さない）", "正方形にする"]
 SIZES = ["1200", "1080", "1500", "1000", "800"]
 CONFIG_PATH = user_data_dir() / "config.json"
 
@@ -76,7 +77,7 @@ def default_output_dir() -> Path:
 
 def load_config() -> dict:
     cfg = {"output_dir": str(default_output_dir()), "pair": False, "auto_rotate": True,
-           "shadow": True, "keep_bg": False, "size": "1200", "model": list(MODELS)[0], "margin": 6}
+           "shadow": True, "keep_bg": False, "keep_bg_fit": True, "size": "1200", "model": list(MODELS)[0], "margin": 6}
     try:
         cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
     except Exception:
@@ -244,7 +245,12 @@ class App:
         ttk.Checkbutton(r2, text="うっすら影", variable=self.shadow_var,
                         command=self.on_option).pack(side="left", padx=(16, 0))
         ttk.Checkbutton(r2, text="背景は消さない", variable=self.keepbg_var,
-                        command=self.on_option).pack(side="left", padx=(16, 0))
+                        command=self.on_keepbg).pack(side="left", padx=(16, 0))
+        self.fit_var = tk.StringVar(value=FIT_CHOICES[0] if self.cfg.get("keep_bg_fit", True) else FIT_CHOICES[1])
+        self.fit_box = ttk.Combobox(r2, textvariable=self.fit_var, values=FIT_CHOICES, state="readonly", width=32)
+        self.fit_box.pack(side="left", padx=(6, 0))
+        self.fit_box.bind("<<ComboboxSelected>>", lambda e: self.on_option())
+        self.fit_box.configure(state="readonly" if self.keepbg_var.get() else "disabled")
         r3 = ttk.Frame(f_opt); r3.pack(fill="x", padx=6, pady=(2, 6))
         ttk.Label(r3, text="サイズ(px)").pack(side="left")
         self.size_var = tk.StringVar(value=self.cfg["size"])
@@ -317,6 +323,10 @@ class App:
         self.store_config()
         self.redraw()
 
+    def on_keepbg(self):
+        self.fit_box.configure(state="readonly" if self.keepbg_var.get() else "disabled")
+        self.on_option()
+
     def on_auto_rotate(self):
         # オン：判定結果の向きに／オフ：元の向きに戻す（手で回した分はリセット）
         for it in self.items:
@@ -330,7 +340,8 @@ class App:
         except Exception:
             margin = 6
         self.cfg.update(output_dir=self.out_var.get(), auto_rotate=self.rot_var.get(),
-                        shadow=self.shadow_var.get(), keep_bg=self.keepbg_var.get(), size=self.size_var.get(),
+                        shadow=self.shadow_var.get(), keep_bg=self.keepbg_var.get(), keep_bg_fit=self.fit_var.get() == FIT_CHOICES[0],
+                        size=self.size_var.get(),
                         model=self.model_var.get(), margin=margin)
         save_config(self.cfg)
 
@@ -856,7 +867,8 @@ class App:
             return
         self.store_config()
         args = Namespace(size=size, ratio="1:1", margin=round(float(self.margin_var.get())) / 100, quality=92,
-                         keep_bg=self.keepbg_var.get(), shadow=self.shadow_var.get(), pair=False,
+                         keep_bg=self.keepbg_var.get(), fit=self.fit_var.get() == FIT_CHOICES[0],
+                         shadow=self.shadow_var.get(), pair=False,
                          gap=0.04, no_refine=False, model=MODELS[self.model_var.get()])
         normalize_links(self.items)
         groups = [g for g in make_groups(self.items) if all(it.state == "ready" for it in g)]

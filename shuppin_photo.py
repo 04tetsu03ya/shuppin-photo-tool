@@ -549,6 +549,64 @@ def crop_around(img: Image.Image, box, aspect: float, margin: float) -> Image.Im
     return out
 
 
+def clean_crop_box(img: Image.Image, mask: Image.Image, box, margin: float):
+    """商品のまわりに余白をとった枠。ただし余白に床・マットなど「撮影台と違う物」が入る方向は、
+    入らなくなるところまで枠を内側に寄せる（正方形にはしない）"""
+    from scipy import ndimage
+    W, H = img.size
+    k = min(1.0, 800 / max(W, H))
+    sw, sh = max(1, int(W * k)), max(1, int(H * k))
+    arr = ndimage.gaussian_filter(np.asarray(img.resize((sw, sh), Image.BILINEAR), dtype=np.float32), sigma=(1.5, 1.5, 0))
+    prod = np.asarray(mask.resize((sw, sh), Image.BILINEAR)) > 100
+    bx0, by0, bx1, by1 = [int(round(v * k)) for v in box]
+    # 撮影台を見つける：商品のまわりから、くっきりした境目（台のふち等）を越えずに広がる範囲。
+    # 光のムラ・影のような「なだらかな明るさの変化」は越えて広がるので、台の暗い側も台として扱える
+    arr = ndimage.gaussian_filter(np.asarray(img.resize((sw, sh), Image.BILINEAR), dtype=np.float32), sigma=(2, 2, 0))
+    g = np.zeros((sh, sw), np.float32)
+    for ch in range(3):
+        g = np.maximum(g, np.hypot(ndimage.sobel(arr[..., ch], 1), ndimage.sobel(arr[..., ch], 0)))
+    passable = (g < 25) & ~prod
+    seeds = ndimage.binary_dilation(prod, iterations=max(3, int(0.008 * max(sw, sh)))) & passable
+    if seeds.sum() < 30:
+        return box_with_margin(box, margin, W, H)
+    lab, _ = ndimage.label(passable)
+    ids = np.unique(lab[seeds])
+    board = np.isin(lab, ids[ids > 0])
+    # 台でも商品でもない所＝床・マットなど。商品の輪郭すぐそば（境目の線）は除く
+    edge_band = ndimage.binary_dilation(prod, iterations=max(3, int(0.012 * max(sw, sh))))
+    dirty = ~board & ~edge_band
+    # 板のつなぎ目の線・影・小さな点は無視して、床やマットのような「広い面」だけを対象にする
+    dirty = ndimage.binary_opening(dirty, structure=_disk(max(2, int(0.006 * max(sw, sh)))))
+    lab, n = ndimage.label(dirty)
+    if n:
+        areas = ndimage.sum(dirty, lab, index=np.arange(1, n + 1))
+        dirty = np.isin(lab, np.flatnonzero(areas >= sw * sh * 0.002) + 1)
+    mx, my = int((bx1 - bx0) * margin), int((by1 - by0) * margin)
+    x0, y0 = max(0, bx0 - mx), max(0, by0 - my)
+    x1, y1 = min(sw, bx1 + mx), min(sh, by1 + my)
+    for _ in range(3):  # 4方向を何度か見直す（縦と横の範囲が互いに影響するため）
+        # 左：商品の左端から外へ見ていき、汚れた列の手前で止める
+        for x in range(bx0 - 1, x0 - 1, -1):
+            if dirty[y0:y1, x].mean() > 0.02:
+                x0 = x + 1; break
+        for x in range(bx1, x1):
+            if dirty[y0:y1, x].mean() > 0.02:
+                x1 = x; break
+        for y in range(by0 - 1, y0 - 1, -1):
+            if dirty[y, x0:x1].mean() > 0.02:
+                y0 = y + 1; break
+        for y in range(by1, y1):
+            if dirty[y, x0:x1].mean() > 0.02:
+                y1 = y; break
+    return (int(x0 / k), int(y0 / k), int(min(W, x1 / k)), int(min(H, y1 / k)))
+
+
+def box_with_margin(box, margin, W, H):
+    x0, y0, x1, y1 = box
+    mx, my = (x1 - x0) * margin, (y1 - y0) * margin
+    return (int(max(0, x0 - mx)), int(max(0, y0 - my)), int(min(W, x1 + mx)), int(min(H, y1 + my)))
+
+
 def extract_subject(path: Path, args, session, rotation: int = 0, raw: np.ndarray | None = None,
                     slots: int = 1):
     """商品部分だけを切り出す。(画像, マスク or None) を返す"""
@@ -557,11 +615,16 @@ def extract_subject(path: Path, args, session, rotation: int = 0, raw: np.ndarra
         raw = rotate_raw(raw, rotation)
     if args.keep_bg:
         # 背景は残す：商品の位置だけAIで調べて、商品が中心になるように切り抜く
-        box = None
+        box = mask = None
         if session is not None:
-            box = bbox_from_mask(make_mask(img, session, raw, refine=False))
+            mask = make_mask(img, session, raw, refine=False)
+            box = bbox_from_mask(mask)
         if box is None:
             box = (0, 0, img.width, img.height)
+        if getattr(args, "fit", False):
+            # 商品の形に合わせる：床・マットが写らないように切り抜く（正方形にしない）
+            cb = clean_crop_box(img, mask, box, args.margin) if mask is not None else box
+            return img.crop(cb), None
         # 1枚：出来上がりの形（正方形）いっぱいに。ペア：商品の形のまま切り抜いて、あとで白地に並べる
         return crop_around(img, box, slot_aspect(args, slots) if slots == 1 else None, args.margin), None
     mask = make_mask(img, session, raw, refine=not args.no_refine)
@@ -578,6 +641,20 @@ def compose(items, args) -> Image.Image:
     rw, rh = parse_ratio(args.ratio)
     out_w = args.size
     out_h = round(args.size * rh / rw)
+    if args.keep_bg and getattr(args, "fit", False):
+        # 商品の形に合わせる：長い辺を出力サイズに。ペアは高さをそろえて横に並べる（間に白いすき間）
+        if len(items) == 1:
+            im = items[0][0]
+            k = args.size / max(im.size)
+            return im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
+        h = args.size
+        gap = round(h * args.gap)
+        ims = [im.resize((max(1, round(im.width * h / im.height)), h), Image.LANCZOS) for im, _ in items]
+        canvas = Image.new("RGB", (sum(i.width for i in ims) + gap * (len(ims) - 1), h), (255, 255, 255))
+        x = 0
+        for i in ims:
+            canvas.paste(i, (x, 0)); x += i.width + gap
+        return canvas
     if args.keep_bg:
         # 背景を残す場合：切り抜いた写真をそのまま枠いっぱいに並べる（ペアの間だけ白いすき間）
         gap = round(min(out_w, out_h) * args.gap) if len(items) > 1 else 0
@@ -704,6 +781,7 @@ def main():
     p.add_argument("--margin", type=float, default=0.06, help="余白の割合（デフォルト0.06）")
     p.add_argument("--quality", type=int, default=92, help="JPEG画質（デフォルト92）")
     p.add_argument("--keep-bg", action="store_true", help="背景を消さない")
+    p.add_argument("--fit", action="store_true", help="背景を消さないとき、正方形にせず商品の形に合わせて切り抜く（床・マットを写さない）")
     p.add_argument("--shadow", action="store_true", help="うっすら影をつける")
     p.add_argument("--pair", action="store_true", help="表・裏の2枚を横に並べて1枚にまとめる")
     p.add_argument("--gap", type=float, default=0.04, help="--pair 時の間隔の割合（デフォルト0.04）")
