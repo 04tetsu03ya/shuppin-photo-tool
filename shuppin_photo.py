@@ -455,6 +455,13 @@ def crop_box(size, crop) -> tuple:
     return int(round(x0)), int(round(y0)), int(round(x0 + side)), int(round(y0 + side))
 
 
+def blacken_board(img: Image.Image, protect: Image.Image | None = None) -> Image.Image:
+    """暗い撮影台（黒いマットなど）が写り込んだアップ写真：台の部分を真っ黒にする"""
+    inv = Image.fromarray(255 - np.asarray(img))
+    out = whiten_board(inv, protect)
+    return Image.fromarray(255 - np.asarray(out))
+
+
 def whiten_board(img: Image.Image, protect: Image.Image | None = None) -> Image.Image:
     """写り込んだ白い板・白い床（写真のふちにつながっている部分）だけを白くする。
     タグ（色つきの紙）や服は残す"""
@@ -511,8 +518,40 @@ def render_closeup(path: Path, args, rotation: int = 0, crop=None, whiten: bool 
     if sq.size[0] > args.size * 1.5:
         sq = sq.resize((int(args.size * 1.5),) * 2, Image.LANCZOS)
     if whiten and not args.keep_bg:
-        sq = whiten_board(sq, protect)
+        mode = getattr(args, "bg_color", "auto")
+        dark = mode == "black" or (mode == "auto" and is_dark_background(sq, protect))
+        sq = blacken_board(sq, protect) if dark else whiten_board(sq, protect)
     return sq.resize((args.size, args.size), Image.LANCZOS)
+
+
+WHITE, BLACK = (255, 255, 255), (0, 0, 0)
+
+
+def is_dark_background(img: Image.Image, mask: Image.Image | None) -> bool:
+    """商品のまわりの背景が暗い（黒っぽいマットなど）か"""
+    from scipy import ndimage
+    small = img.resize(_fit(img.size, 400), Image.BILINEAR)
+    arr = np.asarray(small, dtype=np.float32).mean(axis=2)
+    if mask is not None:
+        m = np.asarray(mask.resize(small.size, Image.BILINEAR)) > 127
+        if m.any() and (~m).any():
+            ring = ndimage.binary_dilation(m, iterations=max(3, int(0.06 * max(small.size)))) & ~m
+            sel = arr[ring] if ring.any() else arr[~m]
+            return float(np.median(sel)) < 110
+    h, w = arr.shape
+    b = max(2, int(min(h, w) * 0.05))
+    border = np.concatenate([arr[:b].ravel(), arr[-b:].ravel(), arr[:, :b].ravel(), arr[:, -b:].ravel()])
+    return float(np.median(border)) < 110
+
+
+def background_color(args, img: Image.Image, mask: Image.Image | None) -> tuple:
+    """出来上がりの背景色：自動（暗い背景なら黒）／白／黒"""
+    mode = getattr(args, "bg_color", "auto")
+    if mode == "black":
+        return BLACK
+    if mode == "white":
+        return WHITE
+    return BLACK if is_dark_background(img, mask) else WHITE
 
 
 def slot_aspect(args, slots: int = 1) -> float:
@@ -523,7 +562,7 @@ def slot_aspect(args, slots: int = 1) -> float:
     return ((out_w - gap * (slots - 1)) / slots) / out_h
 
 
-def crop_around(img: Image.Image, box, aspect: float, margin: float) -> Image.Image:
+def crop_around(img: Image.Image, box, aspect: float, margin: float, fill=(255, 255, 255)) -> Image.Image:
     """商品（box）が中央に来るように、背景ごと指定の縦横比で切り抜く。
     商品のまわりに margin の余白。写真の外にはみ出す分は白で埋める"""
     W, H = img.size
@@ -544,7 +583,7 @@ def crop_around(img: Image.Image, box, aspect: float, margin: float) -> Image.Im
         left = min(max(0, left), W - rw)
     if rh <= H:
         top = min(max(0, top), H - rh)
-    out = Image.new("RGB", (max(1, round(rw)), max(1, round(rh))), (255, 255, 255))
+    out = Image.new("RGB", (max(1, round(rw)), max(1, round(rh))), fill)
     out.paste(img, (round(-left), round(-top)))
     return out
 
@@ -624,16 +663,22 @@ def extract_subject(path: Path, args, session, rotation: int = 0, raw: np.ndarra
         if getattr(args, "fit", False):
             # 商品の形に合わせる：床・マットが写らないように切り抜く（正方形にしない）
             cb = clean_crop_box(img, mask, box, args.margin) if mask is not None else box
-            return img.crop(cb), None
-        # 1枚：出来上がりの形（正方形）いっぱいに。ペア：商品の形のまま切り抜いて、あとで白地に並べる
-        return crop_around(img, box, slot_aspect(args, slots) if slots == 1 else None, args.margin), None
+            out = img.crop(cb)
+            out.info["bg"] = background_color(args, img, mask)
+            return out, None
+        # 1枚：出来上がりの形（正方形）いっぱいに。ペア：商品の形のまま切り抜いて、あとで白地（暗い背景なら黒地）に並べる
+        bg = background_color(args, img, mask)
+        out = crop_around(img, box, slot_aspect(args, slots) if slots == 1 else None, args.margin, bg)
+        out.info["bg"] = bg
+        return out, None
     mask = make_mask(img, session, raw, refine=not args.no_refine)
     box = bbox_from_mask(mask)
     if box is None:
         raise RuntimeError("商品を検出できませんでした")
-    white = Image.new("RGB", img.size, (255, 255, 255))
-    subject = Image.composite(img, white, mask)
-    return subject.crop(box), mask.crop(box)
+    bg = background_color(args, img, mask)
+    subject = Image.composite(img, Image.new("RGB", img.size, bg), mask).crop(box)
+    subject.info["bg"] = bg
+    return subject, mask.crop(box)
 
 
 def compose(items, args) -> Image.Image:
@@ -649,8 +694,9 @@ def compose(items, args) -> Image.Image:
             return im.resize((max(1, round(im.width * k)), max(1, round(im.height * k))), Image.LANCZOS)
         h = args.size
         gap = round(h * args.gap)
+        kb_bg = BLACK if any(im.info.get("bg") == BLACK for im, _ in items) else WHITE
         ims = [im.resize((max(1, round(im.width * h / im.height)), h), Image.LANCZOS) for im, _ in items]
-        canvas = Image.new("RGB", (sum(i.width for i in ims) + gap * (len(ims) - 1), h), (255, 255, 255))
+        canvas = Image.new("RGB", (sum(i.width for i in ims) + gap * (len(ims) - 1), h), kb_bg)
         x = 0
         for i in ims:
             canvas.paste(i, (x, 0)); x += i.width + gap
@@ -659,7 +705,8 @@ def compose(items, args) -> Image.Image:
         # 背景を残す場合：切り抜いた写真をそのまま枠いっぱいに並べる（ペアの間だけ白いすき間）
         gap = round(min(out_w, out_h) * args.gap) if len(items) > 1 else 0
         sw = (out_w - gap * (len(items) - 1)) // len(items)
-        canvas = Image.new("RGB", (out_w, out_h), (255, 255, 255))
+        kb_bg = BLACK if any(im.info.get("bg") == BLACK for im, _ in items) else WHITE
+        canvas = Image.new("RGB", (out_w, out_h), kb_bg)
         if len(items) == 1:
             return items[0][0].resize((out_w, out_h), Image.LANCZOS)
         # ペア：同じ高さにそろえて、白地の中央に並べる
@@ -687,6 +734,8 @@ def compose(items, args) -> Image.Image:
     scale = min((avail_w - gap * (len(items) - 1)) / total_w, avail_h / max_h)
 
     resized = []
+    # 背景色：どれか1枚でも黒背景なら黒（ペアで色がそろうように）
+    bg = BLACK if any(im.info.get("bg") == BLACK for im, _ in items) else WHITE
     for im, m in items:
         size = (max(1, round(im.width * scale)), max(1, round(im.height * scale)))
         resized.append((im.resize(size, Image.LANCZOS),
@@ -694,7 +743,7 @@ def compose(items, args) -> Image.Image:
 
     group_w = sum(im.width for im, _ in resized) + gap * (len(resized) - 1)
     x = (out_w - group_w) // 2
-    canvas = Image.new("RGB", (out_w, out_h), (255, 255, 255))
+    canvas = Image.new("RGB", (out_w, out_h), bg)
 
     positions = []
     for im, m in resized:
@@ -702,7 +751,7 @@ def compose(items, args) -> Image.Image:
         positions.append((im, m, x, y))
         x += im.width + gap
 
-    if args.shadow:
+    if args.shadow and bg == WHITE:  # 黒い背景では影は見えないので付けない
         shadow = Image.new("L", (out_w, out_h), 0)
         for im, m, px, py in positions:
             if m is not None:
@@ -781,6 +830,8 @@ def main():
     p.add_argument("--margin", type=float, default=0.06, help="余白の割合（デフォルト0.06）")
     p.add_argument("--quality", type=int, default=92, help="JPEG画質（デフォルト92）")
     p.add_argument("--keep-bg", action="store_true", help="背景を消さない")
+    p.add_argument("--bg-color", choices=["auto", "white", "black"], default="auto",
+                   help="背景の色：auto（暗い背景なら黒）/ white / black")
     p.add_argument("--fit", action="store_true", help="背景を消さないとき、正方形にせず商品の形に合わせて切り抜く（床・マットを写さない）")
     p.add_argument("--shadow", action="store_true", help="うっすら影をつける")
     p.add_argument("--pair", action="store_true", help="表・裏の2枚を横に並べて1枚にまとめる")

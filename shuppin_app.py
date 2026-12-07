@@ -56,10 +56,11 @@ except Exception:
 from PIL import Image, ImageTk  # noqa: E402
 
 APP_TITLE = "出品写真ツール"
-APP_VERSION = "1.9.0"
+APP_VERSION = "1.10.0"
 MODELS = {"標準（速い）": "isnet-general-use", "高精度（遅い）": "birefnet-general"}
 ANALYZE_MODEL = "isnet-general-use"
 FIT_CHOICES = ["商品に合わせて切る（床を写さない）", "正方形にする"]
+BG_CHOICES = {"自動（暗い背景なら黒）": "auto", "白": "white", "黒": "black"}
 SIZES = ["1200", "1080", "1500", "1000", "800"]
 CONFIG_PATH = user_data_dir() / "config.json"
 
@@ -77,7 +78,7 @@ def default_output_dir() -> Path:
 
 def load_config() -> dict:
     cfg = {"output_dir": str(default_output_dir()), "pair": False, "auto_rotate": True,
-           "shadow": True, "keep_bg": False, "keep_bg_fit": True, "size": "1200", "model": list(MODELS)[0], "margin": 6}
+           "shadow": True, "keep_bg": False, "keep_bg_fit": True, "bg_color": "auto", "size": "1200", "model": list(MODELS)[0], "margin": 6}
     try:
         cfg.update(json.loads(CONFIG_PATH.read_text(encoding="utf-8")))
     except Exception:
@@ -260,6 +261,11 @@ class App:
         self.model_var = tk.StringVar(value=self.cfg["model"] if self.cfg["model"] in MODELS else list(MODELS)[0])
         cm = ttk.Combobox(r3, textvariable=self.model_var, values=list(MODELS), state="readonly", width=12)
         cm.pack(side="left", padx=(4, 16)); cm.bind("<<ComboboxSelected>>", lambda e: self.on_option())
+        ttk.Label(r3, text="背景色").pack(side="left")
+        inv = {v: k for k, v in BG_CHOICES.items()}
+        self.bg_var = tk.StringVar(value=inv.get(self.cfg.get("bg_color", "auto"), list(BG_CHOICES)[0]))
+        cbg = ttk.Combobox(r3, textvariable=self.bg_var, values=list(BG_CHOICES), state="readonly", width=20)
+        cbg.pack(side="left", padx=(4, 16)); cbg.bind("<<ComboboxSelected>>", lambda e: self.on_option())
         ttk.Label(r3, text="余白").pack(side="left")
         self.margin_var = tk.DoubleVar(value=self.cfg["margin"])
         self.margin_lbl = ttk.Label(r3, text=f"{self.cfg['margin']:.0f}%", width=4)
@@ -341,6 +347,7 @@ class App:
             margin = 6
         self.cfg.update(output_dir=self.out_var.get(), auto_rotate=self.rot_var.get(),
                         shadow=self.shadow_var.get(), keep_bg=self.keepbg_var.get(), keep_bg_fit=self.fit_var.get() == FIT_CHOICES[0],
+                        bg_color=BG_CHOICES.get(self.bg_var.get(), "auto"),
                         size=self.size_var.get(),
                         model=self.model_var.get(), margin=margin)
         save_config(self.cfg)
@@ -868,6 +875,7 @@ class App:
         self.store_config()
         args = Namespace(size=size, ratio="1:1", margin=round(float(self.margin_var.get())) / 100, quality=92,
                          keep_bg=self.keepbg_var.get(), fit=self.fit_var.get() == FIT_CHOICES[0],
+                         bg_color=BG_CHOICES.get(self.bg_var.get(), "auto"),
                          shadow=self.shadow_var.get(), pair=False,
                          gap=0.04, no_refine=False, model=MODELS[self.model_var.get()])
         normalize_links(self.items)
