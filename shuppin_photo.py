@@ -226,11 +226,18 @@ def clean_mask(hard: np.ndarray) -> np.ndarray:
     if not hard.any():
         return hard
     n = max(hard.shape)
-    # 1) 離れた小さなゴミを消す（いちばん大きい部分の0.3%未満）
+    # 1) 商品から離れた物を消す
+    #    ・服にくっついている／すぐそばの物（タグ・紐など）は残す
+    #    ・大きな部品（腕時計ベルトの2本目など、いちばん大きい部分の15%以上）は離れていても残す
+    #    ・小さくて離れている物（写り込んだ小物・布の端・ゴミ）は消す
     lab, k = ndimage.label(hard)
     if k > 1:
         areas = ndimage.sum(hard, lab, index=np.arange(1, k + 1))
-        keep = np.flatnonzero(areas >= areas.max() * 0.003) + 1
+        main = lab == (int(np.argmax(areas)) + 1)
+        dist = ndimage.distance_transform_edt(~main)
+        near = n * 0.015
+        keep = [i + 1 for i, a in enumerate(areas)
+                if a >= areas.max() * 0.15 or (a >= areas.max() * 0.0005 and dist[lab == i + 1].min() <= near)]
         hard = np.isin(lab, keep)
     # 2) 服の中の小さな穴（点々）を埋める
     holes = ndimage.binary_fill_holes(hard) & ~hard
@@ -414,7 +421,8 @@ def analyze(path: Path, session: Segmenter | None, auto_rotate: bool = True) -> 
         info["raw"] = raw
         small = img.resize(_fit(img.size, 600), Image.BILINEAR)
         m = np.asarray(make_mask(small, session, raw))
-        info["closeup"] = is_closeup(m)
+        prot = Image.fromarray(raw).resize(small.size, Image.BILINEAR)
+        info["closeup"] = is_closeup(m, small, prot)
         if auto_rotate and not info["closeup"]:
             info.update(orientation.detect(m))
     thumb = img.copy()
@@ -434,7 +442,71 @@ def _fit(size, max_side):
 
 
 # ── アップ写真（素材感・ボタン・ジップなど） ─────────────────────────
-def is_closeup(mask: np.ndarray) -> bool:
+def edge_board(img: Image.Image, protect: Image.Image | None = None, work: int = 600):
+    """写真のふちから見つかる撮影台（白い板／黒いマット）の範囲を返す。
+    戻り値：(台のマスク[作業サイズ], "white" / "black" / None)
+    ・ふちの「明るい無彩色」または「とても暗い無彩色」を出発点に、くっきりした境目を越えずに広がる範囲
+    ・服（色がある・模様の境目がある）には広がらない"""
+    from scipy import ndimage
+    small = img.resize(_fit(img.size, work), Image.BILINEAR)
+    arr = ndimage.gaussian_filter(np.asarray(small, dtype=np.float32), sigma=(1.5, 1.5, 0))
+    h, w = arr.shape[:2]
+    L = arr.mean(axis=2)
+    chroma = arr.max(axis=2) - arr.min(axis=2)
+    g = np.zeros((h, w), np.float32)
+    for ch in range(3):
+        g = np.maximum(g, np.hypot(ndimage.sobel(arr[..., ch], 1), ndimage.sobel(arr[..., ch], 0)))
+    b = max(3, int(min(h, w) * 0.02))
+    border = np.zeros((h, w), bool)
+    border[:b] = border[-b:] = True
+    border[:, :b] = border[:, -b:] = True
+    sure = None
+    if protect is not None:
+        sure = np.asarray(protect.resize((w, h), Image.BILINEAR)) >= 200
+    bright = border & (L >= 165) & (chroma <= 30)
+    dark = border & (L <= 55) & (chroma <= 18)
+    if sure is not None:
+        bright &= ~sure; dark &= ~sure
+    if bright.sum() >= border.sum() * 0.05:
+        mode, seed = "white", bright
+        ref = np.median(arr[bright], axis=0)
+    elif dark.sum() >= border.sum() * 0.25:
+        mode, seed = "black", dark
+        ref = np.median(arr[dark], axis=0)
+    else:
+        return np.zeros((h, w), bool), None
+    d = np.linalg.norm(arr - ref, axis=2)
+    # 台の色に近い（影で少し暗い・明るいのも可）、かつ、なめらかな所だけを通る
+    if mode == "white":
+        like = (d < 70) | ((chroma <= 14) & (L >= float(ref.mean()) * 0.55))
+    else:
+        like = (d < 40) & (chroma <= 22)
+    passable = like & (g < 30)
+    if sure is not None:
+        passable &= ~sure
+    lab, _ = ndimage.label(passable)
+    ids = np.unique(lab[seed & passable])
+    board = np.isin(lab, ids[ids > 0])
+    return board, mode
+
+
+def is_closeup(mask: np.ndarray, img: Image.Image | None = None, protect: Image.Image | None = None) -> bool:
+    """アップ写真か：
+    ・AIの切り抜きが画面いっぱい／2辺以上のふちにかかる（従来の判定）
+    ・AIが商品のごく一部しか見つけられない（服が画面いっぱいで、AIが全体をつかめない）
+    ・撮影台（背景）が写真のふちに少ししか写っていない"""
+    m = mask > 127 if mask.dtype != bool else mask
+    if is_closeup_by_mask(m):
+        return True
+    area = float(m.mean())
+    if img is not None:
+        board, mode = edge_board(img, protect, work=400)
+        if mode is not None:
+            return float(board.mean()) < 0.35
+    return area < 0.04
+
+
+def is_closeup_by_mask(mask: np.ndarray) -> bool:
     """服が画面いっぱい（2辺以上のふちにかかる・大きく写る）ならアップ写真とみなす"""
     m = mask > 127 if mask.dtype != bool else mask
     area = float(m.mean())
@@ -458,6 +530,41 @@ def crop_box(size, crop) -> tuple:
     x0 = min(max(0, cx * w - side / 2), w - side)
     y0 = min(max(0, cy * h - side / 2), h - side)
     return int(round(x0)), int(round(y0)), int(round(x0 + side)), int(round(y0 + side))
+
+
+def paint_edge_board(img: Image.Image, protect: Image.Image | None, bg_color: str = "auto") -> Image.Image:
+    """アップ写真：ふちに写り込んだ撮影台だけを白（黒いマットなら黒）で塗る。服には触れない"""
+    from scipy import ndimage
+    board, mode = edge_board(img, protect, work=900)
+    if mode is None or not board.any():
+        return img
+    h, w = board.shape
+    # アップ写真の背景は「ふちに少し」。大きすぎるなら服を台と間違えている可能性が高いので塗らない
+    if board.mean() > 0.45:
+        return img
+    r = max(2, round(max(h, w) * 0.004))
+    board = _morph("open", board, r)
+    board = _morph("close", board, r)
+    lab, k = ndimage.label(board)
+    if k:
+        areas = ndimage.sum(board, lab, index=np.arange(1, k + 1))
+        board = np.isin(lab, np.flatnonzero(areas >= h * w * 0.002) + 1)
+    if not board.any():
+        return img
+    # 台の中の小さな点（板のつなぎ目・汚れ）も塗る。服の一部（AIが確信している所）は除く
+    holes = ndimage.binary_fill_holes(board) & ~board
+    lab, k = ndimage.label(holes)
+    if k:
+        areas = ndimage.sum(holes, lab, index=np.arange(1, k + 1))
+        small_holes = np.isin(lab, np.flatnonzero(areas < h * w * 0.003) + 1)
+        if protect is not None:
+            small_holes &= ~(np.asarray(protect.resize((w, h), Image.BILINEAR)) >= 200)
+        board |= small_holes
+    color = {"white": 255, "black": 0}[mode] if bg_color == "auto" else (0 if bg_color == "black" else 255)
+    a = Image.fromarray(board.astype(np.uint8) * 255).resize(img.size, Image.BILINEAR)
+    a = np.asarray(a.filter(ImageFilter.GaussianBlur(max(1.0, img.size[0] / w * 1.2)))).astype(np.float32)[..., None] / 255
+    out = np.asarray(img, dtype=np.float32) * (1 - a) + color * a
+    return Image.fromarray(out.clip(0, 255).astype(np.uint8))
 
 
 def blacken_board(img: Image.Image, protect: Image.Image | None = None) -> Image.Image:
@@ -523,9 +630,7 @@ def render_closeup(path: Path, args, rotation: int = 0, crop=None, whiten: bool 
     if sq.size[0] > args.size * 1.5:
         sq = sq.resize((int(args.size * 1.5),) * 2, Image.LANCZOS)
     if whiten and not args.keep_bg:
-        mode = getattr(args, "bg_color", "auto")
-        dark = mode == "black" or (mode == "auto" and is_dark_background(sq, protect))
-        sq = blacken_board(sq, protect) if dark else whiten_board(sq, protect)
+        sq = paint_edge_board(sq, protect, getattr(args, "bg_color", "auto"))
     return sq.resize((args.size, args.size), Image.LANCZOS)
 
 
