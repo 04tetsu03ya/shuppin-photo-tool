@@ -10,7 +10,7 @@ import re as _re
 VERSION = _re.search(r'APP_VERSION = "([0-9.]+)"', Path("shuppin_app.py").read_text(encoding="utf-8")).group(1)
 
 datas, binaries, hiddenimports = [], [], []
-for pkg in ("tkinterdnd2", "onnxruntime"):
+for pkg in ("tkinterdnd2", "onnxruntime", "pillow_heif"):
     d, b, h = collect_all(pkg)
     datas += d; binaries += b; hiddenimports += h
 hiddenimports += collect_submodules("scipy.ndimage")

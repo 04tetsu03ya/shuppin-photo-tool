@@ -42,18 +42,23 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageFilter, ImageOps
 
-EXTS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".bmp", ".tif", ".tiff"}
+EXTS = {".jpg", ".jpeg", ".png", ".webp", ".heic", ".heif", ".hif", ".bmp", ".tif", ".tiff"}
+HEIC_EXTS = {".heic", ".heif", ".hif"}
+
+# iPhone の HEIC 写真を、普通の画像と同じように開けるようにする（撮影日時の読み取りにも必要）
+try:
+    from pillow_heif import register_heif_opener
+    register_heif_opener()
+    HEIC_OK = True
+except Exception:
+    HEIC_OK = False
 
 
 def load_image(path: Path) -> Image.Image:
-    if path.suffix.lower() == ".heic":
-        try:
-            from pillow_heif import register_heif_opener  # iPhone写真用
-            register_heif_opener()
-        except ImportError:
-            raise RuntimeError("HEIC を読むには `pip install pillow-heif` が必要です")
+    if path.suffix.lower() in HEIC_EXTS and not HEIC_OK:
+        raise RuntimeError("HEIC を読むには `pip install pillow-heif` が必要です")
     img = Image.open(path)
-    img = ImageOps.exif_transpose(img)  # スマホ写真の向きを補正
+    img = ImageOps.exif_transpose(img)  # スマホ写真の向きを補正（HEIC は読み込み時に補正済み）
     return img.convert("RGB")
 
 
