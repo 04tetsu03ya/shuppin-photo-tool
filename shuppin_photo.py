@@ -561,10 +561,54 @@ def paint_edge_board(img: Image.Image, protect: Image.Image | None, bg_color: st
             small_holes &= ~(np.asarray(protect.resize((w, h), Image.BILINEAR)) >= 200)
         board |= small_holes
     color = {"white": 255, "black": 0}[mode] if bg_color == "auto" else (0 if bg_color == "black" else 255)
-    a = Image.fromarray(board.astype(np.uint8) * 255).resize(img.size, Image.BILINEAR)
-    a = np.asarray(a.filter(ImageFilter.GaussianBlur(max(1.0, img.size[0] / w * 1.2)))).astype(np.float32)[..., None] / 255
-    out = np.asarray(img, dtype=np.float32) * (1 - a) + color * a
+    a = np.asarray(Image.fromarray(board.astype(np.uint8) * 255).resize(img.size, Image.BILINEAR),
+                   dtype=np.float32) / 255
+    a = edge_fringe_alpha(img, a > 0.5, mode, protect)
+    out = np.asarray(img, dtype=np.float32) * (1 - a[..., None]) + color * a[..., None]
     return Image.fromarray(out.clip(0, 255).astype(np.uint8))
+
+
+def edge_fringe_alpha(img: Image.Image, board: np.ndarray, mode: str, protect: Image.Image | None) -> np.ndarray:
+    """台と服の境目に残る「灰色のモヤ」（台の影・ぼけ）も塗る量を求める。
+    境目の近くだけで、色のない（灰色の）ピクセルを、台の明るさと服の明るさの間のどこにあるかで塗り分ける。
+    服（色がある所）・タグ（茶色っぽい紙）・AIが確信している所は塗らない"""
+    from scipy import ndimage
+    arr = np.asarray(img, dtype=np.float32)
+    H, W = board.shape
+    L = arr.mean(axis=2)
+    chroma = arr.max(axis=2) - arr.min(axis=2)
+    D = max(4, round(max(H, W) * 0.012))
+    dist_board = ndimage.distance_transform_edt(~board)
+    band = (dist_board > 0) & (dist_board <= D)
+    if not band.any():
+        return board.astype(np.float32)
+    garment = dist_board > D
+    s = D * 1.5
+
+    def local_mean(sel):
+        num = ndimage.gaussian_filter(np.where(sel, L, 0), s)
+        den = ndimage.gaussian_filter(sel.astype(np.float32), s)
+        return num / np.maximum(den, 1e-3), den
+
+    Lb, _ = local_mean(board)
+    Lg, gden = local_mean(garment)
+    if mode == "white":
+        t = (L - Lg) / np.maximum(Lb - Lg, 1.0)
+    else:
+        t = (Lg - L) / np.maximum(Lg - Lb, 1.0)
+    # 台と服の明るさの差がはっきりしている所だけ（差が小さいと服を塗ってしまう）
+    contrast = np.abs(Lb - Lg) >= 60
+    fringe = band & contrast & (gden > 0.02) & (chroma <= 10)
+    if protect is not None:
+        fringe &= np.asarray(protect.resize((W, H), Image.BILINEAR)) < 230
+    # 境目から台までつながっている所だけ（服の中の灰色の部分は塗らない）
+    lab, _ = ndimage.label(fringe | board)
+    ids = np.unique(lab[board])
+    fringe &= np.isin(lab, ids[ids > 0])
+    af = np.where(fringe, np.clip((t - 0.15) / 0.6, 0, 1), 0).astype(np.float32)
+    a = np.maximum(board.astype(np.float32), af)
+    # ふちをほんの少しだけなめらかに
+    return np.clip(ndimage.gaussian_filter(a, 0.8), 0, 1)
 
 
 def blacken_board(img: Image.Image, protect: Image.Image | None = None) -> Image.Image:
