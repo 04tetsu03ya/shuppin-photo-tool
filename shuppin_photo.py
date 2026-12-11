@@ -206,7 +206,9 @@ def make_mask(img: Image.Image, session: Segmenter, raw: np.ndarray | None = Non
     lab, _ = ndimage.label(maybe)
     ids = np.unique(lab[sure])
     hard = np.isin(lab, ids[ids > 0]) if sure.any() else sure
+    initial = hard
     hard = clean_mask(hard)
+    bg_removed = np.zeros_like(hard)
     if refine:
         refined = refine_gaps(work, hard, soft)
         removed = hard & ~refined
@@ -214,10 +216,146 @@ def make_mask(img: Image.Image, session: Segmenter, raw: np.ndarray | None = Non
             # すき間を消したあと、ふちを軽く整える（消した背景は戻さない）
             sm = ndimage.gaussian_filter(refined.astype(np.float32), sigma=max(1.0, max(hard.shape) * 0.001))
             hard = (sm >= 0.5) & ~removed
-    if refine:
+        bg_removed |= removed
+        before = hard
         hard = edge_cleanup(work, hard, soft)
+        bg_removed |= before & ~hard
         hard = _morph("open", hard, 1)
-    return upscale_mask(hard, img.size)
+    hard = restore_thin(initial, hard, soft, bg_removed, work)
+    hanger = find_hanger_hook(hard, soft) is not None
+    if hanger:
+        hard = remove_hanger(hard, soft)
+    out = upscale_mask(hard, img.size)
+    out.info["hanger"] = hanger
+    return out
+
+
+def restore_thin(initial: np.ndarray, hard: np.ndarray, soft: np.ndarray, bg_removed: np.ndarray,
+                 img: Image.Image | None = None) -> np.ndarray:
+    """ふちを整える処理で消えてしまった細い部分（ひも・ストラップ・タグの糸など）を戻す。
+    AIが商品と見ていて、服につながっていて、細長いものだけ。背景の色だと分かって消した所は戻さない"""
+    from scipy import ndimage
+    cand = initial & ~hard & ~bg_removed & (soft >= 90)
+    if not hard.any():
+        return hard
+    n = max(hard.shape)
+    lab, k = ndimage.label(cand, structure=np.ones((3, 3)))
+    touch = ndimage.binary_dilation(hard, iterations=2)
+    keep = []
+    for i, sl in enumerate(ndimage.find_objects(lab), start=1):
+        comp = lab[sl] == i
+        if not (comp & touch[sl]).any():
+            continue
+        h_, w_ = comp.shape
+        area = comp.sum()
+        length = max(h_, w_)
+        # 細長い（長さが写真の1.2%以上、太さは長さの1/3以下）
+        if length >= n * 0.012 and area <= length * max(3.0, length / 3):
+            keep.append(i)
+    out = hard | np.isin(lab, keep) if keep else hard.copy()
+    # 戻したひも同士・服とのつなぎ目を少しだけなめらかに
+    out = out | (_morph("close", out, 1) & initial)
+    # 戻した所＋「穴埋め」でふさいだ所（AIははっきり背景と見ている所）
+    added = (out & ~hard) | (out & ~initial & (soft < 30))
+    if img is not None and added.any():
+        # ひもの間に入りこんだ背景（壁・台）は戻さない：まわりの背景の色に近い所を外す
+        arr = np.asarray(img.convert("RGB"), dtype=np.float32)
+        ring = ndimage.binary_dilation(out, iterations=max(3, round(n * 0.006))) & ~out
+        sig = n * 0.02
+        den = ndimage.gaussian_filter(ring.astype(np.float32), sig)
+        bg = np.stack([ndimage.gaussian_filter(np.where(ring, arr[..., c], 0), sig) for c in range(3)], -1)
+        bg = bg / np.maximum(den, 1e-4)[..., None]
+        near_bg = (np.linalg.norm(arr - bg, axis=2) < 35) & (den > 1e-3)
+        out &= ~(added & near_bg)
+    return out
+
+
+def find_hanger_hook(hard: np.ndarray, soft: np.ndarray):
+    """服の上のふちにハンガーのフック（AIが見つけた細い縦の線）があれば、その横位置を返す。なければ None"""
+    from scipy import ndimage
+    if not hard.any():
+        return None
+    H, W = hard.shape
+    if soft.shape != hard.shape:
+        soft = np.asarray(Image.fromarray(soft.astype(np.uint8)).resize((W, H), Image.BILINEAR))
+    rows = np.flatnonzero(hard.any(axis=1))
+    cols = np.flatnonzero(hard.any(axis=0))
+    y_top, y_bot = rows[0], rows[-1]
+    x0, x1 = cols[0], cols[-1]
+    bw, bh = x1 - x0 + 1, y_bot - y_top + 1
+    if bw < 20 or bh < 20:
+        return None
+    # フックを探す：服の上端より上〜少し下で、AIが見ている細い縦の線
+    band_top = max(0, y_top - int(bh * 0.08))
+    band_bot = min(H, y_top + int(bh * 0.02) + 1)
+    hook_zone = (soft[band_top:band_bot] >= 60) & ~ndimage.binary_dilation(hard, iterations=1)[band_top:band_bot]
+    lab, k = ndimage.label(hook_zone)
+    hook_x = None
+    for i, sl in enumerate(ndimage.find_objects(lab), start=1):
+        comp = lab[sl] == i
+        hh, ww = comp.shape
+        cx = (sl[1].start + sl[1].stop) / 2
+        if (hh >= max(3, bh * 0.006) and ww <= max(4, bw * 0.03) and hh >= ww * 1.5
+                and abs(cx - (x0 + x1) / 2) <= bw * 0.25 and sl[0].stop >= band_bot - int(bh * 0.04) - 2):
+            hook_x = int(cx)
+            break
+    return hook_x
+
+
+def remove_hanger(hard: np.ndarray, soft: np.ndarray) -> np.ndarray:
+    """ハンガーに掛けて撮った写真で、服の上に出ているハンガー（フック＋えりの上の山）を消す。
+    ・服の上のふちに細いフック（AIが見つけた細い縦の線）があるときだけ動く
+    ・フックの下にある山が、左右の「くぼみ」で服とはっきり分かれていれば、その山を消す"""
+    from scipy import ndimage
+    if not hard.any():
+        return hard
+    H, W = hard.shape
+    rows = np.flatnonzero(hard.any(axis=1))
+    cols = np.flatnonzero(hard.any(axis=0))
+    y_top, y_bot = rows[0], rows[-1]
+    x0, x1 = cols[0], cols[-1]
+    bw, bh = x1 - x0 + 1, y_bot - y_top + 1
+    if bw < 20 or bh < 20:
+        return hard
+    hook_x = find_hanger_hook(hard, soft)
+    if hook_x is None:
+        return hard
+    out = hard.copy()
+    # 2) フックの下の山を探す（上端の高さ top(x) のくぼみで区切る）
+    top = np.where(hard.any(axis=0), hard.argmax(axis=0), H).astype(np.float32)
+    top = ndimage.median_filter(top, size=max(3, int(bw * 0.01) | 1))
+    reach = int(bw * 0.25)
+    near = top[max(0, hook_x - int(bw * 0.03)):hook_x + int(bw * 0.03) + 1]
+    if near.size and near.min() < H:
+        yb = float(near.min())
+        depth_min = bh * 0.012
+
+        def notch(direction):
+            best_y, best_x = yb, None
+            for step in range(1, reach):
+                x = hook_x + direction * step
+                if x < 0 or x >= W or top[x] >= H:
+                    return None
+                if top[x] > best_y:
+                    best_y, best_x = top[x], x
+                elif best_x is not None and best_y - yb >= depth_min and top[x] < best_y - depth_min * 0.5:
+                    return best_x, best_y  # くぼみを越えて、また上がった
+            return None
+
+        left, right = notch(-1), notch(1)
+        if left and right and (right[0] - left[0]) <= bw * 0.4:
+            (xl, yl), (xr, yr) = left, right
+            xs = np.arange(xl, xr + 1)
+            line = np.interp(xs, [xl, xr], [yl, yr])
+            yy = np.arange(H)[:, None]
+            cut = yy < line[None, :]
+            out[:, xl:xr + 1] &= ~cut
+    # 3) 消したあと服から離れて残った小さなかけら（フックの残りなど）を消す
+    lab, k = ndimage.label(out)
+    if k > 1:
+        areas = ndimage.sum(out, lab, index=np.arange(1, k + 1))
+        out = np.isin(lab, np.flatnonzero(areas >= areas.max() * 0.002) + 1)
+    return out
 
 
 def clean_mask(hard: np.ndarray) -> np.ndarray:
@@ -420,11 +558,16 @@ def analyze(path: Path, session: Segmenter | None, auto_rotate: bool = True) -> 
         raw = session.predict_raw(img)
         info["raw"] = raw
         small = img.resize(_fit(img.size, 600), Image.BILINEAR)
-        m = np.asarray(make_mask(small, session, raw))
+        mimg = make_mask(small, session, raw)
+        m = np.asarray(mimg)
         prot = Image.fromarray(raw).resize(small.size, Image.BILINEAR)
         info["closeup"] = is_closeup(m, small, prot)
         if auto_rotate and not info["closeup"]:
-            info.update(orientation.detect(m))
+            if mimg.info.get("hanger"):
+                # ハンガーに掛けて撮った写真は、もともと正しい向き
+                info.update({"rotation": 0, "kind": None, "confident": True})
+            else:
+                info.update(orientation.detect(m))
     thumb = img.copy()
     thumb.thumbnail((360, 360), Image.LANCZOS)
     info["thumb_orig"] = thumb.copy()
@@ -496,9 +639,13 @@ def is_closeup(mask: np.ndarray, img: Image.Image | None = None, protect: Image.
     ・AIが商品のごく一部しか見つけられない（服が画面いっぱいで、AIが全体をつかめない）
     ・撮影台（背景）が写真のふちに少ししか写っていない"""
     m = mask > 127 if mask.dtype != bool else mask
+    area = float(m.mean())
+    # 服が写真のどのふちにもかかっていない＝全体が写っている（ハンガーで大きく写した写真など）
+    edges = [m[:3].mean(), m[-3:].mean(), m[:, :3].mean(), m[:, -3:].mean()]
+    if max(edges) <= 0.02 and area >= 0.04:
+        return False
     if is_closeup_by_mask(m):
         return True
-    area = float(m.mean())
     if img is not None:
         board, mode = edge_board(img, protect, work=400)
         if mode is not None:
