@@ -56,7 +56,7 @@ except Exception:
 from PIL import Image, ImageTk  # noqa: E402
 
 APP_TITLE = "出品写真ツール"
-APP_VERSION = "1.13.0"
+APP_VERSION = "1.13.1"
 MODELS = {"標準（速い）": "isnet-general-use", "高精度（遅い）": "birefnet-general"}
 ANALYZE_MODEL = "isnet-general-use"
 FIT_CHOICES = ["商品に合わせて切る（床を写さない）", "正方形にする"]

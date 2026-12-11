@@ -198,8 +198,8 @@ def make_mask(img: Image.Image, session: Segmenter, raw: np.ndarray | None = Non
     """商品部分=255, 背景=0 のマスク（ふちは なめらか）を元の写真サイズで返す"""
     from scipy import ndimage
     work = img if max(img.size) <= WORK_SIDE else img.resize(_fit(img.size, WORK_SIDE), Image.LANCZOS)
-    soft = np.asarray(session.predict(work, raw)).astype(np.float32)
-    soft = ndimage.gaussian_filter(soft, sigma=1.0)
+    soft0 = np.asarray(session.predict(work, raw)).astype(np.float32)
+    soft = ndimage.gaussian_filter(soft0, sigma=1.0)
     # AIが確信している部分＋それにつながる「半分くらい自信がある部分」（タグ・ラベル等）
     sure = soft >= 127
     maybe = soft >= 55
@@ -221,29 +221,38 @@ def make_mask(img: Image.Image, session: Segmenter, raw: np.ndarray | None = Non
         hard = edge_cleanup(work, hard, soft)
         bg_removed |= before & ~hard
         hard = _morph("open", hard, 1)
-    hard = restore_thin(initial, hard, soft, bg_removed, work)
-    hanger = find_hanger_hook(hard, soft) is not None
+    hook_x = find_hanger_hook(hard, soft0)
+    hard = restore_thin(initial, hard, soft, bg_removed, work, soft0)
+    hanger = hook_x is not None
     if hanger:
-        hard = remove_hanger(hard, soft)
+        hard = remove_hanger(hard, soft0, hook_x)
     out = upscale_mask(hard, img.size)
     out.info["hanger"] = hanger
     return out
 
 
 def restore_thin(initial: np.ndarray, hard: np.ndarray, soft: np.ndarray, bg_removed: np.ndarray,
-                 img: Image.Image | None = None) -> np.ndarray:
+                 img: Image.Image | None = None, soft0: np.ndarray | None = None) -> np.ndarray:
     """ふちを整える処理で消えてしまった細い部分（ひも・ストラップ・タグの糸など）を戻す。
-    AIが商品と見ていて、服につながっていて、細長いものだけ。背景の色だと分かって消した所は戻さない"""
+    AIが商品と見ていて、服につながっていて、細長いものだけ。背景の色だと分かって消した所は戻さない。
+    高精度モデルは細いひもへの反応が弱く途切れやすいので、弱い反応も拾い、少しの切れ目はつなぐ"""
     from scipy import ndimage
-    cand = initial & ~hard & ~bg_removed & (soft >= 90)
     if not hard.any():
         return hard
+    s0 = soft if soft0 is None else soft0
+    cand = (initial | (s0 >= 45)) & ~hard & ~bg_removed
     n = max(hard.shape)
-    lab, k = ndimage.label(cand, structure=np.ones((3, 3)))
-    touch = ndimage.binary_dilation(hard, iterations=2)
+    gap = max(2, round(n * 0.003))
+    # 少し離れたかけら同士も1本のひもとして扱う
+    grp, _ = ndimage.label(ndimage.binary_dilation(cand, iterations=gap) & ~hard | cand,
+                           structure=np.ones((3, 3)))
+    grp = np.where(cand, grp, 0)
+    touch = ndimage.binary_dilation(hard, iterations=gap + 1)
     keep = []
-    for i, sl in enumerate(ndimage.find_objects(lab), start=1):
-        comp = lab[sl] == i
+    for i, sl in enumerate(ndimage.find_objects(grp), start=1):
+        if sl is None:
+            continue
+        comp = grp[sl] == i
         if not (comp & touch[sl]).any():
             continue
         h_, w_ = comp.shape
@@ -252,8 +261,13 @@ def restore_thin(initial: np.ndarray, hard: np.ndarray, soft: np.ndarray, bg_rem
         # 細長い（長さが写真の1.2%以上、太さは長さの1/3以下）
         if length >= n * 0.012 and area <= length * max(3.0, length / 3):
             keep.append(i)
-    out = hard | np.isin(lab, keep) if keep else hard.copy()
-    # 戻したひも同士・服とのつなぎ目を少しだけなめらかに
+    if keep:
+        kept = np.isin(grp, keep)
+        # 切れ目をつなぐ（つないだ所も、背景の色なら下で外す）
+        bridged = _morph("close", kept | hard, gap) & ndimage.binary_dilation(kept, iterations=gap)
+        out = hard | kept | bridged
+    else:
+        out = hard.copy()
     out = out | (_morph("close", out, 1) & initial)
     # 戻した所＋「穴埋め」でふさいだ所（AIははっきり背景と見ている所）
     added = (out & ~hard) | (out & ~initial & (soft < 30))
@@ -285,24 +299,35 @@ def find_hanger_hook(hard: np.ndarray, soft: np.ndarray):
     bw, bh = x1 - x0 + 1, y_bot - y_top + 1
     if bw < 20 or bh < 20:
         return None
-    # フックを探す：服の上端より上〜少し下で、AIが見ている細い縦の線
+    # フックを探す：服の上端より上で、AIの反応が「細い縦の線」になっている所。
+    # 高精度モデルはフックへの反応が弱いので、まわりより少しでも高い細い筋を探す
     band_top = max(0, y_top - int(bh * 0.08))
-    band_bot = min(H, y_top + int(bh * 0.02) + 1)
-    hook_zone = (soft[band_top:band_bot] >= 60) & ~ndimage.binary_dilation(hard, iterations=1)[band_top:band_bot]
-    lab, k = ndimage.label(hook_zone)
-    hook_x = None
-    for i, sl in enumerate(ndimage.find_objects(lab), start=1):
-        comp = lab[sl] == i
-        hh, ww = comp.shape
-        cx = (sl[1].start + sl[1].stop) / 2
-        if (hh >= max(3, bh * 0.006) and ww <= max(4, bw * 0.03) and hh >= ww * 1.5
-                and abs(cx - (x0 + x1) / 2) <= bw * 0.25 and sl[0].stop >= band_bot - int(bh * 0.04) - 2):
-            hook_x = int(cx)
-            break
+    if y_top - band_top < 3:
+        return None
+    zone = soft[band_top:y_top].astype(np.float32)
+    win = max(5, int(bw * 0.06)) | 1
+    base = ndimage.median_filter(zone, size=(1, win))
+    ridge = (zone - base >= 12) & (zone >= 20)
+    cx0, cx1 = int((x0 + x1) / 2 - bw * 0.25), int((x0 + x1) / 2 + bw * 0.25)
+    ridge[:, :max(0, cx0)] = False
+    ridge[:, cx1 + 1:] = False
+    colsum = ridge.sum(axis=0).astype(np.float32)
+    if colsum.max() <= 0:
+        return None
+    half = max(1, int(bw * 0.012))
+    near = ndimage.uniform_filter1d(colsum, 2 * half + 1) * (2 * half + 1)
+    x_star = int(np.argmax(near))
+    rows_hit = ridge[:, max(0, x_star - half):x_star + half + 1].any(axis=1)
+    # 筋の幅が細い（同じ行で広がっていない）
+    width = ridge[:, max(0, x_star - 3 * half):x_star + 3 * half + 1].sum(axis=1)
+    thin = np.median(width[rows_hit]) <= max(4, bw * 0.03) if rows_hit.any() else False
+    # 筋が服の上端の近くまで届いている
+    reaches = rows_hit[-max(2, len(rows_hit) // 4):].any()
+    hook_x = x_star if (rows_hit.mean() >= 0.5 and thin and reaches) else None
     return hook_x
 
 
-def remove_hanger(hard: np.ndarray, soft: np.ndarray) -> np.ndarray:
+def remove_hanger(hard: np.ndarray, soft: np.ndarray, hook_x: int | None = None) -> np.ndarray:
     """ハンガーに掛けて撮った写真で、服の上に出ているハンガー（フック＋えりの上の山）を消す。
     ・服の上のふちに細いフック（AIが見つけた細い縦の線）があるときだけ動く
     ・フックの下にある山が、左右の「くぼみ」で服とはっきり分かれていれば、その山を消す"""
@@ -317,7 +342,8 @@ def remove_hanger(hard: np.ndarray, soft: np.ndarray) -> np.ndarray:
     bw, bh = x1 - x0 + 1, y_bot - y_top + 1
     if bw < 20 or bh < 20:
         return hard
-    hook_x = find_hanger_hook(hard, soft)
+    if hook_x is None:
+        hook_x = find_hanger_hook(hard, soft)
     if hook_x is None:
         return hard
     out = hard.copy()
